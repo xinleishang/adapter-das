@@ -34,6 +34,10 @@ Per-subtask #229/#234 findings, the main import surfaces covered:
 """
 
 from hcu_adapter._base import ABSENT, LibStubFinder, is_registered
+from hcu_adapter.flashinfer.sampling import (
+    top_k_renorm_probs,
+    top_p_renorm_probs,
+)
 from sgl_kernel.rope_triton import apply_rope_with_cos_sin_cache_inplace
 from sgl_kernel.layernorm import (
     fused_add_rmsnorm as _sgl_fused_add_rmsnorm,
@@ -135,6 +139,8 @@ def register() -> None:
             "flashinfer.sampling": {
                 "min_p_sampling_from_probs": min_p_sampling_from_probs,
                 "softmax": softmax,
+                "top_p_renorm_probs": top_p_renorm_probs,
+                "top_k_renorm_probs": top_k_renorm_probs,
                 "top_k_top_p_sampling_from_probs": top_k_top_p_sampling_from_probs,
             },
         }
