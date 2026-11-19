@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""KV-cache transfer ops (pure-torch ports) for HCU.
+"""KV-cache transfer ops for HCU.
 
 These mirror sgl_kernel.kvcacheio's CUDA/HIP kernels with the same calling
 contracts. All transfers are index-based gather/scatter over whole token rows:
@@ -18,6 +18,9 @@ contracts. All transfers are index-based gather/scatter over whole token rows:
                 ints) so H2D/D2D can be issued without materializing the
                 all-layer view.
 
+The MLA entrypoints use native AOT operators and require int64 GPU indices,
+registered host buffers, and GPU pointer tables for all-layer transfers.
+Other pure-torch entrypoints below retain their existing compatibility paths.
 _indices are int32/int64 device tensors of flat token-slot ids; transfers are
 exact copies (no dtype conversion; item_size is accepted for API parity).
 The scale of these transfers is host<->device hicache traffic; torch ops keep
@@ -29,7 +32,6 @@ from __future__ import annotations
 import ctypes
 import glob
 import os
-from functools import lru_cache
 from typing import List, Optional
 
 import torch
@@ -324,30 +326,12 @@ def transfer_kv_per_layer_mla(
 ):
     if block_quota is None:
         block_quota = _default_mla_block_quota()
-    if torch.version.hip and src.device.type == "cpu" and dst.device.type == "cuda":
-        if (
-            src.dtype != dst.dtype
-            or not src.is_contiguous()
-            or not dst.is_contiguous()
-            or src.stride(0) * src.element_size() != item_size
-            or dst.stride(0) * dst.element_size() != item_size
-        ):
-            raise ValueError("MLA host-to-device transfer requires matching packed KV rows.")
-        if not src.is_pinned():
-            raise ValueError("MLA host-to-device transfer requires pinned host KV rows.")
-        with torch.cuda.device(dst.device):
-            src_ptr = get_device_accessible_ptr(src, dst.device.index)
-            src_layers = torch.tensor([src_ptr], dtype=torch.uint64, device=dst.device)
-            dst_layers = torch.tensor(
-                [dst.data_ptr()], dtype=torch.uint64, device=dst.device
-            )
-            transfer_kv_all_layer_mla(
-                src_layers, dst_layers, src_indices, dst_indices, item_size, 1,
-                block_quota, num_warps_per_block,
-            )
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
         return
-    dst_i = dst_indices.to(torch.long)
-    dst[dst_i] = _row_index(src, src_indices).to(dst.dtype)
+    torch.ops.sgl_kernel.transfer_kv_per_layer_mla.default(
+        src, dst, src_indices, dst_indices, item_size,
+        block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_per_layer_mla_pf_lf(
@@ -361,30 +345,14 @@ def transfer_kv_per_layer_mla_pf_lf(
     block_quota: Optional[int] = None,
     num_warps_per_block: int = 16,
 ):
-    transfer_kv_per_layer_mla(src, dst, src_indices, dst_indices, item_size, block_quota)
-
-
-@lru_cache(maxsize=1)
-def _get_transfer_kv_mla_ptr_table_kernel():
-    # CPU-only environments import this module without Triton installed.
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _transfer_kv_mla_ptr_table(
-        src_layers, dst_layers, src_indices, dst_indices,
-        ROW_BYTES: tl.constexpr, BLOCK_BYTES: tl.constexpr,
-    ):
-        row = tl.program_id(0)
-        layer = tl.program_id(1)
-        cols = tl.arange(0, BLOCK_BYTES)
-        src = tl.load(src_layers + layer).to(tl.pointer_type(tl.uint8))
-        dst = tl.load(dst_layers + layer).to(tl.pointer_type(tl.uint8))
-        src_row = tl.load(src_indices + row).to(tl.int64)
-        dst_row = tl.load(dst_indices + row).to(tl.int64)
-        data = tl.load(src + src_row * ROW_BYTES + cols, cols < ROW_BYTES, other=0)
-        tl.store(dst + dst_row * ROW_BYTES + cols, data, cols < ROW_BYTES)
-    return _transfer_kv_mla_ptr_table
+    if block_quota is None:
+        block_quota = _default_mla_block_quota()
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
+        return
+    torch.ops.sgl_kernel.transfer_kv_per_layer_mla_pf_lf.default(
+        src, dst, src_indices, dst_indices, layer_id, item_size,
+        src_layout_dim, block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_all_layer_mla(
@@ -397,28 +365,12 @@ def transfer_kv_all_layer_mla(
     block_quota: int = 2,
     num_warps_per_block: int = 16,
 ):
-    if src_layers.ndim == 1 and dst_layers.ndim == 1:
-        # SGLang's layer-first pools pass tables of GPU-accessible addresses,
-        # including mapped pinned host memory, rather than stacked buffers.
-        if src_indices.numel() == 0 or num_layers == 0:
-            return
-        from triton import next_power_of_2
-
-        device = src_layers.device
-        kernel = _get_transfer_kv_mla_ptr_table_kernel()
-        kernel[(src_indices.numel(), num_layers)](
-            src_layers,
-            dst_layers,
-            src_indices.to(device=device).contiguous(),
-            dst_indices.to(device=device).contiguous(),
-            item_size,
-            next_power_of_2(item_size),
-        )
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
         return
-    src_i = src_indices.to(torch.long)
-    dst_i = dst_indices.to(torch.long)
-    for l in range(num_layers):
-        dst_layers[l][dst_i] = _row_index(src_layers[l], src_i).to(dst_layers.dtype)
+    torch.ops.sgl_kernel.transfer_kv_all_layer_mla.default(
+        src_layers, dst_layers, src_indices, dst_indices, item_size,
+        num_layers, block_quota, num_warps_per_block,
+    )
 
 
 def transfer_kv_all_layer_mla_lf_pf(
@@ -432,8 +384,11 @@ def transfer_kv_all_layer_mla_lf_pf(
     block_quota: int = 2,
     num_warps_per_block: int = 16,
 ):
-    transfer_kv_all_layer_mla(
-        src_layers, dst, src_indices, dst_indices, item_size, num_layers
+    if src_indices.numel() == 0 and dst_indices.numel() == 0:
+        return
+    torch.ops.sgl_kernel.transfer_kv_all_layer_mla_lf_pf.default(
+        src_layers, dst, src_indices, dst_indices, item_size,
+        dst_layout_dim, num_layers, block_quota, num_warps_per_block,
     )
 
 
